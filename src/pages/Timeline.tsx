@@ -5,6 +5,7 @@ import { TimelineEntry } from '../types';
 import { useTimeline } from '../hooks/useLocalStorage';
 import { generateId, storage } from '../utils/storage';
 import ConfirmDialog from '../components/ConfirmDialog';
+import { showToast } from '../components/Toast';
 import { usePullToRefresh } from '../hooks/usePullToRefresh';
 import { haptic } from '../utils/haptic';
 
@@ -13,24 +14,31 @@ function TimelineCard({ entry, index, onEdit, onDelete, onPhotoClick }: {
   index: number;
   onEdit: (entry: TimelineEntry) => void;
   onDelete: (id: string) => void;
-  onPhotoClick: (src: string) => void;
+  onPhotoClick: (photos: string[], index: number) => void;
 }) {
-  const [photo, setPhoto] = useState<string | undefined>(entry.photo);
+  const [photos, setPhotos] = useState<string[]>(entry.photos || []);
   const [photoLoading, setPhotoLoading] = useState(false);
+  const [activePhoto, setActivePhoto] = useState(0);
   const cardRef = useRef<HTMLDivElement>(null);
+  const carouselRef = useRef<HTMLDivElement>(null);
+
+  // Keep the carousel in sync when an edit replaces the entry's photos
+  useEffect(() => {
+    if (entry.photos) setPhotos(entry.photos);
+  }, [entry.photos]);
 
   useEffect(() => {
-    if (!entry.hasPhoto || entry.photo) return;
+    if (!entry.hasPhoto || (entry.photos && entry.photos.length > 0)) return;
 
     const observer = new IntersectionObserver(
       ([e]) => {
         if (e.isIntersecting) {
           observer.disconnect();
           setPhotoLoading(true);
-          storage.getTimelineEntryPhoto(entry.id).then((p) => {
-            setPhoto(p);
-            setPhotoLoading(false);
-          });
+          storage.getTimelineEntryPhotos(entry.id)
+            .then((p) => setPhotos(p))
+            .catch(() => {})
+            .finally(() => setPhotoLoading(false));
         }
       },
       { rootMargin: '200px' }
@@ -38,7 +46,18 @@ function TimelineCard({ entry, index, onEdit, onDelete, onPhotoClick }: {
 
     if (cardRef.current) observer.observe(cardRef.current);
     return () => observer.disconnect();
-  }, [entry.id, entry.hasPhoto, entry.photo]);
+  }, [entry.id, entry.hasPhoto, entry.photos]);
+
+  const handleCarouselScroll = () => {
+    const el = carouselRef.current;
+    if (!el || el.clientWidth === 0) return;
+    setActivePhoto(Math.round(el.scrollLeft / el.clientWidth));
+  };
+
+  const scrollToPhoto = (i: number) => {
+    const el = carouselRef.current;
+    if (el) el.scrollTo({ left: i * el.clientWidth, behavior: 'smooth' });
+  };
 
   const staggerDelay = Math.min(index * 0.1, 0.5);
 
@@ -82,13 +101,39 @@ function TimelineCard({ entry, index, onEdit, onDelete, onPhotoClick }: {
         {photoLoading && (
           <div className="w-full h-48 rounded-lg mb-2 bg-primary-50 dark:bg-gray-700 animate-pulse" />
         )}
-        {photo && (
-          <img
-            src={photo}
-            alt={entry.title}
-            onClick={() => onPhotoClick(photo)}
-            className="w-full h-48 object-cover rounded-lg mb-2 cursor-pointer active:opacity-80"
-          />
+        {photos.length > 0 && (
+          <div className="mb-2">
+            <div
+              ref={carouselRef}
+              onScroll={handleCarouselScroll}
+              className="flex overflow-x-auto snap-x snap-mandatory rounded-lg"
+              style={{ scrollbarWidth: 'none' }}
+            >
+              {photos.map((src, i) => (
+                <img
+                  key={i}
+                  src={src}
+                  alt={entry.title}
+                  onClick={() => onPhotoClick(photos, i)}
+                  className="w-full h-48 object-cover flex-shrink-0 snap-center cursor-pointer active:opacity-80"
+                />
+              ))}
+            </div>
+            {photos.length > 1 && (
+              <div className="flex justify-center gap-1.5 mt-2">
+                {photos.map((_, i) => (
+                  <button
+                    key={i}
+                    aria-label={`Slika ${i + 1}`}
+                    onClick={() => scrollToPhoto(i)}
+                    className={`w-1.5 h-1.5 rounded-full transition-colors ${
+                      i === activePhoto ? 'bg-primary-400' : 'bg-primary-200 dark:bg-gray-600'
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
         )}
         {entry.description && (
           <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed">{entry.description}</p>
@@ -98,20 +143,56 @@ function TimelineCard({ entry, index, onEdit, onDelete, onPhotoClick }: {
   );
 }
 
+const MAX_PHOTOS = 10;
+
+// Resolves null when the browser can't decode the file (e.g. HEIC) —
+// must always settle, or the form's photoStatus gate locks up
+export function compressPhoto(file: File): Promise<string | null> {
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      try {
+        const MAX_DIM = 1200;
+        let { width, height } = img;
+        if (width > MAX_DIM || height > MAX_DIM) {
+          const scale = MAX_DIM / Math.max(width, height);
+          width = Math.round(width * scale);
+          height = Math.round(height * scale);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext('2d')!.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', 0.7));
+      } catch {
+        resolve(null);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
 export default function Timeline() {
   const { entries, isLoading, isSyncing, addEntry, updateEntry, deleteEntry, refresh, page, setPage, totalPages } = useTimeline();
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [lightboxPhoto, setLightboxPhoto] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ photos: string[]; index: number } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [photoStatus, setPhotoStatus] = useState<null | 'compressing' | 'ready'>(null);
+  const [photoStatus, setPhotoStatus] = useState<null | 'loading' | 'compressing' | 'ready'>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formData, setFormData] = useState({
     date: '',
     title: '',
     description: '',
-    photo: '',
+    photos: [] as string[],
   });
   const { containerRef, pullDistance, isRefreshing } = usePullToRefresh(refresh);
 
@@ -140,36 +221,43 @@ export default function Timeline() {
   }, [filteredEntries]);
 
   const resetForm = () => {
-    setFormData({ date: '', title: '', description: '', photo: '' });
+    editPhotoFetchId.current = null;
+    setFormData({ date: '', title: '', description: '', photos: [] });
     setIsAdding(false);
     setEditingId(null);
     setPhotoStatus(null);
   };
 
-  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const room = MAX_PHOTOS - formData.photos.length;
+    if (files.length > room) {
+      showToast(`Najviše ${MAX_PHOTOS} slika po uspomeni.`);
+    }
+    const accepted = files.slice(0, Math.max(0, room));
+    if (accepted.length === 0) return;
 
     setPhotoStatus('compressing');
-    const img = new window.Image();
-    img.onload = () => {
-      const MAX_DIM = 1200;
-      let { width, height } = img;
-      if (width > MAX_DIM || height > MAX_DIM) {
-        const scale = MAX_DIM / Math.max(width, height);
-        width = Math.round(width * scale);
-        height = Math.round(height * scale);
+    let failed = 0;
+    for (const file of accepted) {
+      const compressed = await compressPhoto(file);
+      if (compressed === null) {
+        failed++;
+        continue;
       }
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      canvas.getContext('2d')!.drawImage(img, 0, 0, width, height);
-      const compressed = canvas.toDataURL('image/jpeg', 0.7);
-      setFormData((prev) => ({ ...prev, photo: compressed }));
-      setPhotoStatus('ready');
-      URL.revokeObjectURL(img.src);
-    };
-    img.src = URL.createObjectURL(file);
+      setFormData((prev) => ({ ...prev, photos: [...prev.photos, compressed] }));
+    }
+    if (failed > 0) {
+      showToast(failed === 1 ? 'Jedna slika nije podržana.' : 'Neke slike nisu podržane.');
+    }
+    setPhotoStatus('ready');
+  };
+
+  const removePhoto = (index: number) => {
+    setFormData((prev) => ({ ...prev, photos: prev.photos.filter((_, i) => i !== index) }));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -196,16 +284,44 @@ export default function Timeline() {
     }
   };
 
+  // Which entry the in-flight edit photo fetch belongs to; a fetch whose id
+  // no longer matches (form closed / different entry opened) is discarded
+  const editPhotoFetchId = useRef<string | null>(null);
+
+  const loadEditPhotos = async (entryId: string) => {
+    editPhotoFetchId.current = entryId;
+    setPhotoStatus('loading');
+    try {
+      // fresh: bypass the IndexedDB cache — saving a stale list would delete
+      // photos added from the other device
+      const photos = await storage.getTimelineEntryPhotos(entryId, { fresh: true });
+      if (editPhotoFetchId.current !== entryId) return;
+      setFormData((prev) => ({ ...prev, photos }));
+      setPhotoStatus(photos.length > 0 ? 'ready' : null);
+    } catch {
+      if (editPhotoFetchId.current !== entryId) return;
+      // photoStatus stays 'loading' so saving stays blocked — a save now
+      // would wipe the entry's photos
+      showToast('Nije uspjelo učitati slike.', () => loadEditPhotos(entryId));
+    }
+  };
+
   const handleEdit = (entry: TimelineEntry) => {
+    editPhotoFetchId.current = null;
     setFormData({
       date: entry.date,
       title: entry.title,
       description: entry.description,
-      photo: entry.photo || '',
+      photos: entry.photos ? [...entry.photos] : [],
     });
     setEditingId(entry.id);
     setIsAdding(true);
-    setPhotoStatus(entry.photo ? 'ready' : null);
+    setPhotoStatus(entry.photos && entry.photos.length > 0 ? 'ready' : null);
+
+    // List entries don't carry photo data — fetch it so saving doesn't wipe photos
+    if (entry.hasPhoto && (!entry.photos || entry.photos.length === 0)) {
+      loadEditPhotos(entry.id);
+    }
   };
 
   const handleDelete = (id: string) => {
@@ -308,35 +424,52 @@ export default function Timeline() {
             />
           </div>
           <div>
-            <label className="block text-sm text-gray-600 dark:text-gray-300 mb-1">Slika</label>
+            <label className="block text-sm text-gray-600 dark:text-gray-300 mb-1">Slike</label>
             <label className="flex items-center justify-center gap-2 w-full px-3 py-2 rounded-lg border border-dashed border-primary-300 dark:border-gray-600 cursor-pointer hover:bg-primary-50 dark:hover:bg-gray-700 transition-colors">
-              {photoStatus === 'compressing' ? (
+              {photoStatus === 'compressing' || photoStatus === 'loading' ? (
                 <>
                   <Loader2 className="w-5 h-5 text-primary-400 animate-spin" />
-                  <span className="text-sm text-primary-500">Kompresija...</span>
+                  <span className="text-sm text-primary-500">
+                    {photoStatus === 'loading' ? 'Učitavanje...' : 'Kompresija...'}
+                  </span>
                 </>
               ) : (
                 <>
                   <Image className="w-5 h-5 text-primary-400" />
                   <span className="text-sm text-primary-500">
-                    {formData.photo ? 'Promijeni sliku' : 'Dodaj sliku'}
+                    {formData.photos.length > 0 ? 'Dodaj još slika' : 'Dodaj slike'}
                   </span>
                 </>
               )}
               <input
                 type="file"
                 accept="image/*"
+                multiple
                 onChange={handlePhotoUpload}
                 className="hidden"
-                disabled={photoStatus === 'compressing'}
+                disabled={photoStatus === 'compressing' || photoStatus === 'loading'}
               />
             </label>
-            {formData.photo && (
-              <img
-                src={formData.photo}
-                alt="Preview"
-                className="mt-2 w-full h-32 object-cover rounded-lg"
-              />
+            {formData.photos.length > 0 && (
+              <div className="grid grid-cols-3 gap-2 mt-2">
+                {formData.photos.map((src, i) => (
+                  <div key={i} className="relative">
+                    <img
+                      src={src}
+                      alt={`Slika ${i + 1}`}
+                      className="w-full h-20 object-cover rounded-lg"
+                    />
+                    <button
+                      type="button"
+                      aria-label={`Ukloni sliku ${i + 1}`}
+                      onClick={() => removePhoto(i)}
+                      className="absolute -top-1.5 -right-1.5 bg-red-500 text-white rounded-full p-1 shadow"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
           <div className="flex gap-2">
@@ -350,13 +483,13 @@ export default function Timeline() {
             </button>
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || photoStatus === 'loading' || photoStatus === 'compressing'}
               className="flex-1 py-2 bg-primary-400 text-white rounded-lg hover:bg-primary-500 disabled:opacity-50 flex items-center justify-center gap-2"
             >
               {isSubmitting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span className="text-sm">{formData.photo ? 'Slanje...' : 'Čuvanje...'}</span>
+                  <span className="text-sm">{formData.photos.length > 0 ? 'Slanje...' : 'Čuvanje...'}</span>
                 </>
               ) : (
                 <Check className="w-4 h-4" />
@@ -416,7 +549,7 @@ export default function Timeline() {
                         index={index}
                         onEdit={handleEdit}
                         onDelete={handleDelete}
-                        onPhotoClick={(src) => { haptic(); setLightboxPhoto(src); }}
+                        onPhotoClick={(photos, i) => { haptic(); setLightbox({ photos, index: i }); }}
                       />
                     </div>
                   ))}
@@ -451,24 +584,52 @@ export default function Timeline() {
 
       {/* Photo Lightbox */}
       <AnimatePresence>
-        {lightboxPhoto && (
+        {lightbox && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             className="fixed inset-0 bg-black/90 z-50 flex items-center justify-center p-4"
-            onClick={() => setLightboxPhoto(null)}
+            onClick={() => setLightbox(null)}
           >
             <motion.img
+              key={lightbox.index}
               initial={{ scale: 0.8 }}
               animate={{ scale: 1 }}
               exit={{ scale: 0.8 }}
-              src={lightboxPhoto}
+              src={lightbox.photos[lightbox.index]}
               alt=""
               className="max-w-full max-h-full object-contain rounded-lg"
             />
+            {lightbox.photos.length > 1 && (
+              <>
+                <button
+                  aria-label="Prethodna slika"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setLightbox((lb) => lb && { ...lb, index: (lb.index - 1 + lb.photos.length) % lb.photos.length });
+                  }}
+                  className="absolute left-2 top-1/2 -translate-y-1/2 p-2 text-white/80 hover:text-white"
+                >
+                  <ChevronLeft className="w-8 h-8" />
+                </button>
+                <button
+                  aria-label="Sljedeća slika"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setLightbox((lb) => lb && { ...lb, index: (lb.index + 1) % lb.photos.length });
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-white/80 hover:text-white"
+                >
+                  <ChevronRight className="w-8 h-8" />
+                </button>
+                <div className="absolute bottom-4 left-1/2 -translate-x-1/2 text-white/80 text-sm">
+                  {lightbox.index + 1} / {lightbox.photos.length}
+                </div>
+              </>
+            )}
             <button
-              onClick={() => setLightboxPhoto(null)}
+              onClick={() => setLightbox(null)}
               className="absolute top-4 right-4 p-2 text-white/80 hover:text-white"
             >
               <X className="w-6 h-6" />

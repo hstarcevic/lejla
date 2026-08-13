@@ -19,6 +19,8 @@ export interface Database {
           date: string;
           title: string;
           description: string;
+          photos: string[];
+          /** Legacy single-photo column, superseded by `photos` (kept during rollout) */
           photo: string | null;
           created_at: string;
           updated_at: string;
@@ -28,6 +30,7 @@ export interface Database {
           date: string;
           title: string;
           description: string;
+          photos?: string[];
           photo?: string | null;
           created_at?: string;
           updated_at?: string;
@@ -37,6 +40,7 @@ export interface Database {
           date?: string;
           title?: string;
           description?: string;
+          photos?: string[];
           photo?: string | null;
           created_at?: string;
           updated_at?: string;

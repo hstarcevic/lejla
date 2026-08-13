@@ -43,6 +43,7 @@ supabase-setup.sql         # Full DB schema for fresh installs (tables, RLS, sto
 migrations/                # Incremental migrations already applied to the live instance
   001_add_updated_at.sql   # updated_at columns + triggers + indexes
   002_enable_realtime.sql  # Adds content tables to the realtime publication
+  003_multi_photos.sql     # photos JSONB array column + backfill from legacy photo column
 ```
 
 ## Key Patterns
@@ -50,7 +51,7 @@ migrations/                # Incremental migrations already applied to the live 
 - **Optimistic updates:** UI updates instantly, Supabase write happens async. On failure, hooks revert by re-fetching and show an error toast with a retry action.
 - **Stale-while-revalidate:** Cached data shown immediately from localStorage, fresh data fetched in background. A syncing dot indicator shows when revalidating.
 - **Incremental sync:** Each table has an `updated_at` column maintained by a Postgres trigger. `storage.sync*()` first fetches only `id, updated_at` metadata; if nothing changed since the cached `lastSyncTime`, the cache is returned untouched. Otherwise only delta rows (`.gt('updated_at', lastSyncTime)`) are fetched and merged; cached IDs no longer present are dropped (handles deletes).
-- **Photo handling:** Photos are compressed client-side (max 1200px, JPEG 70% quality) and uploaded to the Supabase Storage `photos` bucket as `{entryId}.jpg`; base64-in-DB is only a fallback if the upload fails. Timeline list queries exclude the `photo` column — photos lazy-load per card via IntersectionObserver and are cached in IndexedDB (`lejla_photos`).
+- **Photo handling:** Each memory holds up to 10 photos in a `photos` JSONB array (Storage URLs, or base64 as fallback if upload fails). Photos are compressed client-side (max 1200px, JPEG 70% quality) and uploaded to the Supabase Storage `photos` bucket as `{entryId}/{photoId}.jpg` (legacy single photos live at `{entryId}.jpg`; the old `photo` column is kept but no longer written). Timeline list queries exclude photo data — photos lazy-load per card via IntersectionObserver into a scroll-snap carousel and are cached in IndexedDB (`lejla_photos`). Edits clean up Storage files for removed photos; deletes remove the whole `{entryId}/` prefix.
 - **Realtime notifications:** `useNotifications` subscribes to INSERT events on all three content tables and fires browser Notifications. Own writes are suppressed via `trackOwnWrite(id)` (a module-level set with a 10s TTL) called by `storage.ts` on every insert.
 - **Toasts:** `Toast.tsx` exposes `showToast(msg, onRetry?)` / `showSuccessToast(msg)` backed by a module-level store — callable from anywhere, no context or prop drilling.
 - **Dark mode:** Persisted in localStorage (`lejla_theme`), toggled via `dark` class on `<html>`. Also rewrites the `color-scheme` and `theme-color` meta tags so Chrome's auto-dark-mode doesn't double-darken.
@@ -103,7 +104,7 @@ All tables use UUID PKs, RLS enabled with permissive public policies. The live i
 
 ## Testing
 
-80 tests across 7 files covering:
+93 tests across 7 files covering:
 
 - `storage.test.ts` — CRUD operations, error handling, caching, cache fallback
 - `logger.test.ts` — Console output, batched Supabase flush, failure handling

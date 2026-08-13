@@ -59,13 +59,18 @@ function openPhotoDB(): Promise<IDBDatabase> {
   });
 }
 
-async function getCachedPhoto(id: string): Promise<string | undefined> {
+async function getCachedPhotos(id: string): Promise<string[] | undefined> {
   try {
     const db = await openPhotoDB();
     return new Promise((resolve) => {
       const tx = db.transaction(PHOTO_STORE, 'readonly');
       const req = tx.objectStore(PHOTO_STORE).get(id);
-      req.onsuccess = () => resolve(req.result || undefined);
+      req.onsuccess = () => {
+        const val = req.result;
+        if (!val) return resolve(undefined);
+        // Old cache entries stored a single photo string
+        resolve(typeof val === 'string' ? [val] : val);
+      };
       req.onerror = () => resolve(undefined);
     });
   } catch {
@@ -73,11 +78,24 @@ async function getCachedPhoto(id: string): Promise<string | undefined> {
   }
 }
 
-async function setCachedPhoto(id: string, photo: string): Promise<void> {
+async function setCachedPhotos(id: string, photos: string[]): Promise<void> {
   try {
     const db = await openPhotoDB();
     const tx = db.transaction(PHOTO_STORE, 'readwrite');
-    tx.objectStore(PHOTO_STORE).put(photo, id);
+    tx.objectStore(PHOTO_STORE).put(photos, id);
+  } catch {
+    // ignore cache failures
+  }
+}
+
+async function deleteCachedPhotos(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  try {
+    const db = await openPhotoDB();
+    const tx = db.transaction(PHOTO_STORE, 'readwrite');
+    for (const id of ids) {
+      tx.objectStore(PHOTO_STORE).delete(id);
+    }
   } catch {
     // ignore cache failures
   }
@@ -96,7 +114,7 @@ function base64ToBlob(base64: string): Blob {
 
 async function uploadPhoto(entryId: string, base64: string): Promise<string> {
   const blob = base64ToBlob(base64);
-  const path = `${entryId}.jpg`;
+  const path = `${entryId}/${crypto.randomUUID()}.jpg`;
 
   const { error } = await supabase.storage
     .from('photos')
@@ -112,8 +130,32 @@ async function uploadPhoto(entryId: string, base64: string): Promise<string> {
   return data.publicUrl;
 }
 
-async function deletePhoto(entryId: string): Promise<void> {
-  await supabase.storage.from('photos').remove([`${entryId}.jpg`]);
+// Upload any new (data:) photos, pass through already-uploaded URLs / base64 fallbacks
+async function resolvePhotos(entryId: string, photos: string[] | undefined): Promise<string[]> {
+  const resolved: string[] = [];
+  for (const photo of photos || []) {
+    resolved.push(photo.startsWith('data:') ? await uploadPhoto(entryId, photo) : photo);
+  }
+  return resolved;
+}
+
+const STORAGE_PATH_MARKER = '/storage/v1/object/public/photos/';
+
+function storagePathFromUrl(url: string): string | null {
+  const idx = url.indexOf(STORAGE_PATH_MARKER);
+  return idx === -1 ? null : decodeURIComponent(url.slice(idx + STORAGE_PATH_MARKER.length));
+}
+
+async function deleteEntryPhotos(entryId: string): Promise<void> {
+  try {
+    const bucket = supabase.storage.from('photos');
+    const { data: files } = await bucket.list(entryId);
+    const paths = (files || []).map((f) => `${entryId}/${f.name}`);
+    // Also remove the pre-multi-photo legacy path
+    await bucket.remove([...paths, `${entryId}.jpg`]);
+  } catch {
+    // best-effort cleanup — ignore failures
+  }
 }
 
 export const storage = {
@@ -158,11 +200,22 @@ export const storage = {
       }
 
       // Fetch photo IDs for changed entries + any new entries
-      const { data: photoData } = await supabase
+      // (legacy `photo` column included for rows written by stale clients)
+      const { data: photoData, error: photoError } = await supabase
         .from('timeline_entries')
         .select('id')
-        .not('photo', 'is', null);
+        .or('photos.neq.[],photo.not.is.null');
+
+      if (photoError) {
+        logger.error('timeline.sync.photos', 'Photo probe failed, falling back to cache', { error: photoError.message });
+        return cache.data;
+      }
       const idsWithPhotos = new Set((photoData || []).map((p) => p.id));
+
+      // Entries changed on another device may have different photos now —
+      // drop their stale IndexedDB photo cache (removed entries too)
+      const removedIds = [...cachedIds].filter((id) => !currentIds.has(id));
+      deleteCachedPhotos([...(delta || []).map((e) => e.id), ...removedIds]);
 
       // Build delta map
       const deltaMap = new Map((delta || []).map((e) => [e.id, {
@@ -200,10 +253,10 @@ export const storage = {
       return cache?.data || [];
     }
 
-    const { data: photoData } = await supabase
+    const { data: photoData, error: photoError } = await supabase
       .from('timeline_entries')
       .select('id')
-      .not('photo', 'is', null);
+      .or('photos.neq.[],photo.not.is.null');
     const idsWithPhotos = new Set((photoData || []).map((p) => p.id));
 
     const entries = (data || []).map((entry) => ({
@@ -214,51 +267,60 @@ export const storage = {
       hasPhoto: idsWithPhotos.has(entry.id),
     }));
 
+    if (photoError) {
+      // Still show entries, but don't cache the unknown hasPhoto flags
+      logger.error('timeline.sync.photos', 'Photo probe failed, skipping cache write', { error: photoError.message });
+      return entries;
+    }
+
     const syncTime = new Date().toISOString();
     setSyncCache(CACHE_TIMELINE, entries, syncTime);
     return entries;
   },
 
-  getTimelineEntryPhoto: async (id: string): Promise<string | undefined> => {
-    // Check IndexedDB cache first
-    const cached = await getCachedPhoto(id);
-    if (cached) return cached;
+  getTimelineEntryPhotos: async (id: string, opts?: { fresh?: boolean }): Promise<string[]> => {
+    // Check IndexedDB cache first (skipped for edits, which must see the
+    // real current state — saving a stale list deletes the missing photos)
+    if (!opts?.fresh) {
+      const cached = await getCachedPhotos(id);
+      if (cached && cached.length > 0) return cached;
+    }
 
     const { data, error } = await supabase
       .from('timeline_entries')
-      .select('photo')
+      .select('photos, photo')
       .eq('id', id)
       .single();
 
-    if (error || !data) return undefined;
-    const photo = data.photo || undefined;
+    if (error) {
+      logger.error('timeline.photos', 'Failed to fetch photos', { id, error: error.message });
+      throw new Error(`Failed to fetch photos: ${error.message}`);
+    }
+    if (!data) return [];
+    // Fall back to the legacy single-photo column for rows written by old clients
+    const photos: string[] = (data.photos && data.photos.length > 0)
+      ? data.photos
+      : (data.photo ? [data.photo] : []);
 
-    if (photo) {
-      setCachedPhoto(id, photo);
+    if (photos.length > 0) {
+      setCachedPhotos(id, photos);
     }
 
-    return photo;
+    return photos;
   },
 
   addTimelineEntry: async (entry: TimelineEntry): Promise<void> => {
-    logger.info('timeline.add', 'Adding timeline entry', { id: entry.id, title: entry.title, hasPhoto: !!entry.photo });
+    logger.info('timeline.add', 'Adding timeline entry', { id: entry.id, title: entry.title, photoCount: entry.photos?.length || 0 });
     trackOwnWrite(entry.id);
 
-    let photoValue: string | null = null;
-    if (entry.photo) {
-      if (entry.photo.startsWith('data:')) {
-        photoValue = await uploadPhoto(entry.id, entry.photo);
-      } else {
-        photoValue = entry.photo;
-      }
-    }
+    const photos = await resolvePhotos(entry.id, entry.photos);
 
     const { error } = await supabase.from('timeline_entries').insert({
       id: entry.id,
       date: entry.date,
       title: entry.title,
       description: entry.description,
-      photo: photoValue,
+      photos,
     });
 
     if (error) {
@@ -270,14 +332,14 @@ export const storage = {
   updateTimelineEntry: async (entry: TimelineEntry): Promise<void> => {
     logger.info('timeline.update', 'Updating timeline entry', { id: entry.id, title: entry.title });
 
-    let photoValue: string | null = null;
-    if (entry.photo) {
-      if (entry.photo.startsWith('data:')) {
-        photoValue = await uploadPhoto(entry.id, entry.photo);
-      } else {
-        photoValue = entry.photo;
-      }
-    }
+    // Snapshot current photos so files removed in this edit can be cleaned up
+    const { data: existing } = await supabase
+      .from('timeline_entries')
+      .select('photos, photo')
+      .eq('id', entry.id)
+      .single();
+
+    const photos = await resolvePhotos(entry.id, entry.photos);
 
     const { error } = await supabase
       .from('timeline_entries')
@@ -285,7 +347,10 @@ export const storage = {
         date: entry.date,
         title: entry.title,
         description: entry.description,
-        photo: photoValue,
+        photos,
+        // Clear the legacy column so its file (deleted below when dropped)
+        // can't resurrect via the legacy fallback
+        photo: null,
       })
       .eq('id', entry.id);
 
@@ -293,19 +358,34 @@ export const storage = {
       logger.error('timeline.update', 'Failed to update timeline entry', { id: entry.id, error: error.message, code: error.code });
       throw new Error(`Failed to update timeline entry: ${error.message}`);
     }
+
+    // Best-effort cleanup of Storage files no longer referenced
+    const oldPhotos: string[] = existing?.photos?.length ? existing.photos : (existing?.photo ? [existing.photo] : []);
+    const keep = new Set(photos);
+    const removedPaths = oldPhotos
+      .filter((p) => !keep.has(p))
+      .map(storagePathFromUrl)
+      .filter((p): p is string => p !== null);
+    if (removedPaths.length > 0) {
+      await supabase.storage.from('photos').remove(removedPaths).catch(() => {});
+    }
+
+    // Refresh the photo cache so edits show up immediately
+    setCachedPhotos(entry.id, photos);
   },
 
   deleteTimelineEntry: async (id: string): Promise<void> => {
     logger.info('timeline.delete', 'Deleting timeline entry', { id });
 
     const { error } = await supabase.from('timeline_entries').delete().eq('id', id);
-    // Also clean up photo from Storage (ignore errors)
-    deletePhoto(id);
 
     if (error) {
       logger.error('timeline.delete', 'Failed to delete timeline entry', { id, error: error.message, code: error.code });
       throw new Error(`Failed to delete timeline entry: ${error.message}`);
     }
+
+    // Clean up photos from Storage only after the row is really gone (best-effort)
+    await deleteEntryPhotos(id);
   },
 
   // Letters - incremental sync

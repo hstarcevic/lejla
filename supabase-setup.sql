@@ -4,7 +4,8 @@ CREATE TABLE IF NOT EXISTS timeline_entries (
   date DATE NOT NULL,
   title TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
-  photo TEXT,
+  photos JSONB NOT NULL DEFAULT '[]'::jsonb,
+  photo TEXT, -- legacy single-photo column, superseded by photos (kept for rollout compat)
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
   updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );

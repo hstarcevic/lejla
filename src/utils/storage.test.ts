@@ -9,6 +9,7 @@ const { mockChain, mockFrom, mockLogger } = vi.hoisted(() => {
     eq: vi.fn(),
     neq: vi.fn(),
     not: vi.fn(),
+    or: vi.fn(),
     gt: vi.fn(),
     order: vi.fn(),
     limit: vi.fn(),
@@ -26,6 +27,7 @@ const mockStorageBucket = {
   upload: vi.fn().mockResolvedValue({ error: null }),
   getPublicUrl: vi.fn().mockReturnValue({ data: { publicUrl: 'https://storage.test/photo.jpg' } }),
   remove: vi.fn().mockResolvedValue({ error: null }),
+  list: vi.fn().mockResolvedValue({ data: [], error: null }),
 };
 
 vi.mock('../lib/supabase', () => ({
@@ -41,7 +43,7 @@ vi.mock('./logger', () => ({
 
 import { storage, generateId } from './storage';
 
-const MOCK_KEYS = ['select', 'insert', 'update', 'delete', 'eq', 'neq', 'not', 'gt', 'order', 'limit', 'single'];
+const MOCK_KEYS = ['select', 'insert', 'update', 'delete', 'eq', 'neq', 'not', 'or', 'gt', 'order', 'limit', 'single'];
 
 function resetChain() {
   delete (mockChain as Record<string, unknown>).then;
@@ -55,6 +57,20 @@ function resolveChain(data: unknown = null, error: unknown = null) {
   Object.assign(mockChain, {
     then: (resolve: (v: unknown) => void) => {
       const result = { data, error };
+      resolve(result);
+      return Promise.resolve(result);
+    },
+  });
+}
+
+// Resolve consecutive awaited queries with different results (last one repeats)
+function resolveChainSeq(results: Array<{ data?: unknown; error?: unknown }>) {
+  resetChain();
+  const queue = [...results];
+  Object.assign(mockChain, {
+    then: (resolve: (v: unknown) => void) => {
+      const next = queue.length > 1 ? queue.shift()! : queue[0];
+      const result = { data: next.data ?? null, error: next.error ?? null };
       resolve(result);
       return Promise.resolve(result);
     },
@@ -100,10 +116,10 @@ describe('storage - Timeline CRUD', () => {
     date: '2024-01-01',
     title: 'Test',
     description: 'desc',
-    photo: 'data:image/jpeg;base64,abc',
+    photos: ['data:image/jpeg;base64,abc'],
   };
 
-  it('addTimelineEntry calls supabase insert', async () => {
+  it('addTimelineEntry uploads data: photos and inserts URL array', async () => {
     resolveChain(null, null);
     await storage.addTimelineEntry(entry);
 
@@ -113,9 +129,21 @@ describe('storage - Timeline CRUD', () => {
       date: '2024-01-01',
       title: 'Test',
       description: 'desc',
-      photo: 'https://storage.test/photo.jpg',
+      photos: ['https://storage.test/photo.jpg'],
     });
     expect(mockLogger.info).toHaveBeenCalledWith('timeline.add', expect.any(String), expect.objectContaining({ id: 'entry-1' }));
+  });
+
+  it('addTimelineEntry uploads each photo under the entry prefix', async () => {
+    resolveChain(null, null);
+    await storage.addTimelineEntry({ ...entry, photos: ['data:image/jpeg;base64,aaa', 'data:image/jpeg;base64,bbb'] });
+
+    expect(mockStorageBucket.upload).toHaveBeenCalledTimes(2);
+    for (const call of mockStorageBucket.upload.mock.calls) {
+      expect(call[0]).toMatch(/^entry-1\/[\w-]+\.jpg$/);
+    }
+    const [first, second] = mockStorageBucket.upload.mock.calls;
+    expect(first[0]).not.toBe(second[0]);
   });
 
   it('addTimelineEntry throws on error', async () => {
@@ -124,17 +152,38 @@ describe('storage - Timeline CRUD', () => {
     expect(mockLogger.error).toHaveBeenCalled();
   });
 
-  it('updateTimelineEntry calls supabase update + eq', async () => {
+  it('updateTimelineEntry keeps existing URLs and uploads only new data: photos', async () => {
     resolveChain(null, null);
-    await storage.updateTimelineEntry(entry);
+    await storage.updateTimelineEntry({
+      ...entry,
+      photos: ['https://existing.test/old.jpg', 'data:image/jpeg;base64,new'],
+    });
 
+    expect(mockStorageBucket.upload).toHaveBeenCalledTimes(1);
     expect(mockChain.update).toHaveBeenCalledWith({
       date: '2024-01-01',
       title: 'Test',
       description: 'desc',
-      photo: 'https://storage.test/photo.jpg',
+      photos: ['https://existing.test/old.jpg', 'https://storage.test/photo.jpg'],
+      photo: null,
     });
     expect(mockChain.eq).toHaveBeenCalledWith('id', 'entry-1');
+  });
+
+  it('updateTimelineEntry clears the legacy photo column', async () => {
+    resolveChain(null, null);
+    await storage.updateTimelineEntry({ ...entry, photos: [] });
+    expect(mockChain.update).toHaveBeenCalledWith(expect.objectContaining({ photo: null }));
+  });
+
+  it('updateTimelineEntry deletes storage files for photos removed in the edit', async () => {
+    const keepUrl = 'https://x.test/storage/v1/object/public/photos/entry-1/keep.jpg';
+    const oldUrl = 'https://x.test/storage/v1/object/public/photos/entry-1/old.jpg';
+    resolveChain({ photos: [oldUrl, keepUrl] }, null);
+
+    await storage.updateTimelineEntry({ ...entry, photos: [keepUrl] });
+
+    expect(mockStorageBucket.remove).toHaveBeenCalledWith(['entry-1/old.jpg']);
   });
 
   it('updateTimelineEntry throws on error', async () => {
@@ -150,15 +199,75 @@ describe('storage - Timeline CRUD', () => {
     expect(mockChain.eq).toHaveBeenCalledWith('id', 'entry-1');
   });
 
+  it('deleteTimelineEntry removes stored photos including legacy path', async () => {
+    resolveChain(null, null);
+    mockStorageBucket.list.mockResolvedValueOnce({ data: [{ name: 'p1.jpg' }, { name: 'p2.jpg' }], error: null });
+    await storage.deleteTimelineEntry('entry-1');
+
+    expect(mockStorageBucket.list).toHaveBeenCalledWith('entry-1');
+    expect(mockStorageBucket.remove).toHaveBeenCalledWith(['entry-1/p1.jpg', 'entry-1/p2.jpg', 'entry-1.jpg']);
+  });
+
   it('deleteTimelineEntry throws on error', async () => {
     resolveChain(null, { message: 'delete failed', code: '' });
     await expect(storage.deleteTimelineEntry('entry-1')).rejects.toThrow('Failed to delete timeline entry');
   });
 
-  it('addTimelineEntry stores null when no photo', async () => {
+  it('deleteTimelineEntry does not touch Storage when the DB delete fails', async () => {
+    resolveChain(null, { message: 'delete failed', code: '' });
+    await expect(storage.deleteTimelineEntry('entry-1')).rejects.toThrow();
+    expect(mockStorageBucket.list).not.toHaveBeenCalled();
+    expect(mockStorageBucket.remove).not.toHaveBeenCalled();
+  });
+
+  it('addTimelineEntry stores empty array when no photos', async () => {
     resolveChain(null, null);
-    await storage.addTimelineEntry({ ...entry, photo: undefined });
-    expect(mockChain.insert).toHaveBeenCalledWith(expect.objectContaining({ photo: null }));
+    await storage.addTimelineEntry({ ...entry, photos: undefined });
+    expect(mockChain.insert).toHaveBeenCalledWith(expect.objectContaining({ photos: [] }));
+  });
+});
+
+describe('storage - Timeline photos', () => {
+  it('getTimelineEntryPhotos returns the photos array', async () => {
+    resolveChain({ photos: ['url1', 'url2'], photo: null }, null);
+    const photos = await storage.getTimelineEntryPhotos('entry-1');
+    expect(photos).toEqual(['url1', 'url2']);
+  });
+
+  it('getTimelineEntryPhotos falls back to legacy photo column', async () => {
+    resolveChain({ photos: [], photo: 'legacy-url' }, null);
+    const photos = await storage.getTimelineEntryPhotos('entry-1');
+    expect(photos).toEqual(['legacy-url']);
+  });
+
+  it('getTimelineEntryPhotos throws on fetch error so callers can tell "failed" from "no photos"', async () => {
+    resolveChain(null, { message: 'network down' });
+    await expect(storage.getTimelineEntryPhotos('entry-1')).rejects.toThrow('Failed to fetch photos');
+  });
+
+  it('syncTimeline detects photos via photos array or legacy photo column', async () => {
+    const entries = [{ id: '1', date: '2024-01-01', title: 'T', description: '' }];
+    resolveChain(entries, null);
+    const result = await storage.syncTimeline();
+
+    expect(mockChain.or).toHaveBeenCalledWith('photos.neq.[],photo.not.is.null');
+    expect(result[0].hasPhoto).toBe(true);
+  });
+
+  it('syncTimeline does not persist the cache when the photo probe fails', async () => {
+    const entries = [{ id: '1', date: '2024-01-01', title: 'T', description: '' }];
+    resolveChainSeq([
+      { data: entries },
+      { error: { message: 'probe down' } },
+    ]);
+    const result = await storage.syncTimeline();
+
+    // Entries still returned so the UI isn't empty, but the poisoned
+    // hasPhoto:false result must not be cached with a fresh lastSyncTime
+    expect(result).toHaveLength(1);
+    const cacheWrites = (localStorage.setItem as ReturnType<typeof vi.fn>).mock.calls
+      .filter(([key]) => key === 'lejla_cache_timeline');
+    expect(cacheWrites).toHaveLength(0);
   });
 });
 

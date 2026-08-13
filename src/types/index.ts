@@ -3,7 +3,7 @@ export interface TimelineEntry {
   date: string;
   title: string;
   description: string;
-  photo?: string;
+  photos?: string[];
   hasPhoto?: boolean;
 }
 
