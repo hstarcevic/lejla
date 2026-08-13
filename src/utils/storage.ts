@@ -7,7 +7,10 @@ import { trackOwnWrite } from '../hooks/useNotifications';
 const AUTH_KEY = 'lejla_authenticated';
 
 // Local cache keys
-const CACHE_TIMELINE = 'lejla_cache_timeline';
+// v2: timeline hasPhoto flags are computed from the photos array — flags in
+// the v1 cache came from the old photo-column probe and may be wrong
+const CACHE_TIMELINE = 'lejla_cache_timeline_v2';
+const CACHE_TIMELINE_V1 = 'lejla_cache_timeline';
 const CACHE_LETTERS = 'lejla_cache_letters';
 const CACHE_FLOWERS = 'lejla_cache_flowers';
 
@@ -165,6 +168,9 @@ export const storage = {
   },
 
   syncTimeline: async (): Promise<TimelineEntry[]> => {
+    // Drop the pre-multi-photo cache; its hasPhoto flags may be poisoned
+    try { localStorage.removeItem(CACHE_TIMELINE_V1); } catch { /* ignore */ }
+
     const cache = getSyncCache<TimelineEntry>(CACHE_TIMELINE);
 
     if (cache && cache.lastSyncTime) {

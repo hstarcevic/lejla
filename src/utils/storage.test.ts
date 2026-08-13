@@ -408,29 +408,30 @@ describe('storage - Caching', () => {
     expect(storage.getCachedFlowers()).toBeNull();
   });
 
-  it('syncTimeline caches results in localStorage', async () => {
+  it('syncTimeline caches results under the v2 key', async () => {
     const entries = [{ id: '1', date: '2024-01-01', title: 'T', description: '' }];
     resolveChain(entries, null);
     await storage.syncTimeline();
-    expect(localStorage.setItem).toHaveBeenCalled();
+    const keys = (localStorage.setItem as ReturnType<typeof vi.fn>).mock.calls.map(([k]) => k);
+    expect(keys).toContain('lejla_cache_timeline_v2');
   });
 
   it('syncTimeline falls back to cache on error', async () => {
-    localStorage.setItem('lejla_cache_timeline', JSON.stringify({ data: [{ id: 'cached' }], lastSyncTime: '2024-01-01T00:00:00Z' }));
+    localStorage.setItem('lejla_cache_timeline_v2', JSON.stringify({ data: [{ id: 'cached' }], lastSyncTime: '2024-01-01T00:00:00Z' }));
     resolveChain(null, { message: 'network error', code: '' });
     const result = await storage.syncTimeline();
     expect(result).toEqual([{ id: 'cached' }]);
   });
 
   it('getCachedTimeline reads old plain-array cache format', () => {
-    localStorage.setItem('lejla_cache_timeline', JSON.stringify([{ id: '1' }]));
+    localStorage.setItem('lejla_cache_timeline_v2', JSON.stringify([{ id: '1' }]));
     expect(storage.getCachedTimeline()).toEqual([{ id: '1' }]);
   });
 
   it('syncTimeline uses cache when no changes detected', async () => {
     const cached = [{ id: '1', date: '2024-01-01', title: 'T', description: '', hasPhoto: false }];
     const syncTime = '2024-06-01T00:00:00Z';
-    localStorage.setItem('lejla_cache_timeline', JSON.stringify({ data: cached, lastSyncTime: syncTime }));
+    localStorage.setItem('lejla_cache_timeline_v2', JSON.stringify({ data: cached, lastSyncTime: syncTime }));
 
     // Metadata query returns same ID with older updated_at
     resolveChain([{ id: '1', updated_at: '2024-05-01T00:00:00Z' }], null);
@@ -438,5 +439,20 @@ describe('storage - Caching', () => {
     expect(result).toEqual(cached);
     // Should NOT have called select for the delta (only metadata query)
     expect(mockChain.gt).not.toHaveBeenCalled();
+  });
+
+  it('syncTimeline ignores a pre-multi-photo v1 cache and drops it', async () => {
+    // A v1 cache may carry hasPhoto flags computed by the old photo-column
+    // probe (e.g. hasPhoto:false for a photos-array entry) — it must not
+    // short-circuit the sync
+    const poisoned = [{ id: '1', date: '2024-01-01', title: 'T', description: '', hasPhoto: false }];
+    localStorage.setItem('lejla_cache_timeline', JSON.stringify({ data: poisoned, lastSyncTime: '2024-06-01T00:00:00Z' }));
+
+    const entries = [{ id: '1', date: '2024-01-01', title: 'T', description: '' }];
+    resolveChain(entries, null);
+    const result = await storage.syncTimeline();
+
+    expect(result[0].hasPhoto).toBe(true); // full fetch with the new probe, not the poisoned cache
+    expect(localStorage.removeItem).toHaveBeenCalledWith('lejla_cache_timeline');
   });
 });
